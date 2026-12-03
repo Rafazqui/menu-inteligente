@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { BellRing, Check, Dices, Footprints, Gift, Receipt, Smartphone, Sparkles, Undo2, Volume2, VolumeX, X } from "lucide-react";
 import type { OverviewLoan, OverviewRequest, OverviewTable } from "@/lib/admin";
 import { timeAgo } from "@/components/mesa/RequestStatus";
+import { useAlertaSonido } from "@/provider/AlertaSonido";
 import { PushToggle } from "./PushToggle";
 
 interface Overview {
@@ -29,57 +30,6 @@ function detail(r: OverviewRequest): string | null {
   return r.message;
 }
 
-const SOUND_KEY = "hr-panel-sonido";
-
-/** Pitido corto generado con WebAudio (no requiere archivos). */
-function useBeep() {
-  const ctx = useRef<AudioContext | null>(null);
-  // El panel solo se dibuja en el navegador (antes muestra "Cargando…"), así que leer localStorage aquí es seguro.
-  const [enabled, setEnabled] = useState(() => {
-    try {
-      return localStorage.getItem(SOUND_KEY) === "1";
-    } catch {
-      return false;
-    }
-  });
-
-  const unlock = useCallback(() => {
-    if (!ctx.current) ctx.current = new AudioContext();
-    ctx.current.resume();
-  }, []);
-
-  const toggle = useCallback(() => {
-    unlock();
-    setEnabled((e) => {
-      try {
-        localStorage.setItem(SOUND_KEY, e ? "0" : "1");
-      } catch {}
-      return !e;
-    });
-  }, [unlock]);
-
-  const beep = useCallback(() => {
-    if (!enabled) return;
-    if (!ctx.current) ctx.current = new AudioContext();
-    const ac = ctx.current;
-    if (ac.state === "suspended") ac.resume();
-    [0, 0.18].forEach((delay, i) => {
-      const o = ac.createOscillator();
-      const g = ac.createGain();
-      o.type = "sine";
-      o.frequency.value = i === 0 ? 880 : 1320;
-      g.gain.setValueAtTime(0.0001, ac.currentTime + delay);
-      g.gain.exponentialRampToValueAtTime(0.35, ac.currentTime + delay + 0.02);
-      g.gain.exponentialRampToValueAtTime(0.0001, ac.currentTime + delay + 0.25);
-      o.connect(g).connect(ac.destination);
-      o.start(ac.currentTime + delay);
-      o.stop(ac.currentTime + delay + 0.3);
-    });
-  }, [enabled]);
-
-  return { enabled, toggle, beep, unlock };
-}
-
 async function fetchOverview(): Promise<Overview | "unauth" | null> {
   const res = await fetch("/api/admin/overview", { cache: "no-store" }).catch(() => null);
   if (res?.status === 401) return "unauth";
@@ -92,11 +42,11 @@ export function LivePanel() {
   const [connected, setConnected] = useState(false);
   const [selected, setSelected] = useState<number | null>(null);
   const [, tick] = useState(0);
-  const { enabled, toggle, beep, unlock } = useBeep();
-  const beepRef = useRef(beep);
+  const { enabled, toggle, play, unlock } = useAlertaSonido();
+  const playRef = useRef(play);
   useEffect(() => {
-    beepRef.current = beep;
-  }, [beep]);
+    playRef.current = play;
+  }, [play]);
 
   const apply = useCallback(
     (d: Overview | "unauth" | null) => {
@@ -118,7 +68,7 @@ export function LivePanel() {
       setConnected(true);
       const evt = JSON.parse(m.data);
       if (evt.alert) {
-        beepRef.current();
+        playRef.current();
         navigator.vibrate?.([120, 60, 120]);
       }
       if (timer) clearTimeout(timer);
@@ -151,6 +101,19 @@ export function LivePanel() {
     load();
   }
 
+  async function setRequests(ids: number[], status: string) {
+    await Promise.all(
+      ids.map((id) =>
+        fetch(`/api/admin/requests/${id}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ status }),
+        }),
+      ),
+    );
+    load();
+  }
+
   async function returnGame(gameId: number) {
     await fetch(`/api/admin/boardgames/${gameId}`, {
       method: "POST",
@@ -177,6 +140,13 @@ export function LivePanel() {
   const sel = data.tables.find((t) => t.id === selected) ?? null;
   const requestsByTable = new Map<number, number>();
   for (const r of data.active) requestsByTable.set(r.table_number, (requestsByTable.get(r.table_number) ?? 0) + 1);
+
+  const activeByTable = data.active.reduce<OverviewRequest[][]>((groups, r) => {
+    const g = groups.find((x) => x[0].table_number === r.table_number);
+    if (g) g.push(r);
+    else groups.push([r]);
+    return groups;
+  }, []);
 
   return (
     <div onPointerDown={unlock}>
@@ -223,38 +193,85 @@ export function LivePanel() {
               </article>
             ))}
 
-            {data.active.map((r) => (
-              <article
-                key={r.id}
-                className={`card pop-in flex flex-wrap items-center gap-4 p-4 ${r.status === "pending" ? "border-brand/50" : ""}`}
-              >
-                <TableBadge n={r.table_number} area={r.area} pulse={r.status === "pending"} />
-                <div className="min-w-40 flex-1">
-                  <p className="flex items-center gap-2 font-semibold">
-                    <span className={`grid size-8 place-items-center rounded-lg ${TYPE[r.type].cls}`}>{TYPE[r.type].icon}</span>
-                    {TYPE[r.type].label}
-                  </p>
-                  {detail(r) && <p className="mt-1 text-lg leading-snug">{detail(r)}</p>}
-                  <p className="text-xs text-muted">
-                    {timeAgo(r.created_at)}
-                    {r.status === "attending" && ` · en camino${r.handled_by_name ? ` (${r.handled_by_name})` : ""}`}
-                  </p>
-                </div>
-                <div className="flex gap-2">
-                  <button onClick={() => setRequest(r.id, "cancelled")} className="btn-ghost grid size-11 place-items-center" aria-label="Descartar" title="Descartar">
-                    <X size={18} />
-                  </button>
-                  {r.status === "pending" && r.type !== "prize" && (
-                    <button onClick={() => setRequest(r.id, "attending")} className="btn-ghost inline-flex items-center gap-2 px-4 py-2.5 text-sm">
-                      <Footprints size={16} /> Voy
-                    </button>
-                  )}
-                  <button onClick={() => setRequest(r.id, "done")} className="btn-brand inline-flex items-center gap-2 px-4 py-2.5 text-sm">
-                    <Check size={16} /> {r.type === "prize" || r.type === "boardgame" ? "Entregado" : "Listo"}
-                  </button>
-                </div>
-              </article>
-            ))}
+            {activeByTable.map((group) => {
+              const first = group[0];
+              const hasPending = group.some((r) => r.status === "pending");
+              const attendIds = group.filter((r) => r.status === "pending" && r.type !== "prize").map((r) => r.id);
+              const ids = group.map((r) => r.id);
+
+              if (group.length === 1) {
+                const r = first;
+                return (
+                  <article
+                    key={r.id}
+                    className={`card pop-in flex flex-wrap items-center gap-4 p-4 ${r.status === "pending" ? "border-brand/50" : ""}`}
+                  >
+                    <TableBadge n={r.table_number} area={r.area} pulse={r.status === "pending"} />
+                    <div className="min-w-40 flex-1">
+                      <p className="flex items-center gap-2 font-semibold">
+                        <span className={`grid size-8 place-items-center rounded-lg ${TYPE[r.type].cls}`}>{TYPE[r.type].icon}</span>
+                        {TYPE[r.type].label}
+                      </p>
+                      {detail(r) && <p className="mt-1 text-lg leading-snug">{detail(r)}</p>}
+                      <p className="text-xs text-muted">
+                        {timeAgo(r.created_at)}
+                        {r.status === "attending" && ` · en camino${r.handled_by_name ? ` (${r.handled_by_name})` : ""}`}
+                      </p>
+                    </div>
+                    <div className="flex gap-2">
+                      <button onClick={() => setRequest(r.id, "cancelled")} className="btn-ghost grid size-11 place-items-center" aria-label="Descartar" title="Descartar">
+                        <X size={18} />
+                      </button>
+                      {r.status === "pending" && r.type !== "prize" && (
+                        <button onClick={() => setRequest(r.id, "attending")} className="btn-ghost inline-flex items-center gap-2 px-4 py-2.5 text-sm">
+                          <Footprints size={16} /> Voy
+                        </button>
+                      )}
+                      <button onClick={() => setRequest(r.id, "done")} className="btn-brand inline-flex items-center gap-2 px-4 py-2.5 text-sm">
+                        <Check size={16} /> {r.type === "prize" || r.type === "boardgame" ? "Entregado" : "Listo"}
+                      </button>
+                    </div>
+                  </article>
+                );
+              }
+
+              return (
+                <article
+                  key={`table-${first.table_number}`}
+                  className={`card pop-in flex flex-wrap items-start gap-4 p-4 ${hasPending ? "border-brand/50" : ""}`}
+                >
+                  <TableBadge n={first.table_number} area={first.area} pulse={hasPending} />
+                  <div className="min-w-40 flex-1 space-y-3">
+                    {group.map((r, i) => (
+                      <div key={r.id} className={i > 0 ? "border-t border-line pt-3" : ""}>
+                        <p className="flex items-center gap-2 font-semibold">
+                          <span className={`grid size-8 place-items-center rounded-lg ${TYPE[r.type].cls}`}>{TYPE[r.type].icon}</span>
+                          {TYPE[r.type].label}
+                        </p>
+                        {detail(r) && <p className="mt-1 text-lg leading-snug">{detail(r)}</p>}
+                        <p className="text-xs text-muted">
+                          {timeAgo(r.created_at)}
+                          {r.status === "attending" && ` · en camino${r.handled_by_name ? ` (${r.handled_by_name})` : ""}`}
+                        </p>
+                      </div>
+                    ))}
+                    <div className="flex flex-wrap justify-end gap-2 border-t border-line pt-3">
+                      <button onClick={() => setRequests(ids, "cancelled")} className="btn-ghost grid size-11 place-items-center" aria-label="Descartar" title="Descartar">
+                        <X size={18} />
+                      </button>
+                      {attendIds.length > 0 && (
+                        <button onClick={() => setRequests(attendIds, "attending")} className="btn-ghost inline-flex items-center gap-2 px-4 py-2.5 text-sm">
+                          <Footprints size={16} /> Voy
+                        </button>
+                      )}
+                      <button onClick={() => setRequests(ids, "done")} className="btn-brand inline-flex items-center gap-2 px-4 py-2.5 text-sm">
+                        <Check size={16} /> Listo
+                      </button>
+                    </div>
+                  </div>
+                </article>
+              );
+            })}
 
             {data.active.length === 0 && pendingTables.length === 0 && (
               <div className="card p-8 text-center text-muted">Todo tranquilo por ahora ☕</div>
@@ -326,13 +343,12 @@ export function LivePanel() {
                         <button
                           key={t.id}
                           onClick={() => setSelected(t.id)}
-                          className={`relative grid aspect-square place-items-center rounded-2xl border text-lg font-bold transition-transform active:scale-95 ${
-                            st === "pending"
+                          className={`relative grid aspect-square place-items-center rounded-2xl border text-lg font-bold transition-transform active:scale-95 ${st === "pending"
                               ? "pulse-ring border-brand bg-brand text-brand-ink"
                               : st === "open"
                                 ? "border-brand bg-brand/15 text-brand"
                                 : "border-line bg-surface-2 text-muted"
-                          }`}
+                            }`}
                         >
                           {t.number}
                           {count > 0 && (

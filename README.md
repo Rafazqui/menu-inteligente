@@ -53,10 +53,11 @@ Para fijarlas tú desde el inicio, define `SEED_OWNER_PASSWORD` y `SEED_STAFF_PA
 ### ¿Olvidaste una contraseña?
 
 ```powershell
-npm run usuario:clave -- admin
+npm run usuario:clave -- --list   # ver usuarios disponibles
+npm run usuario:clave -- admin    # generar contraseña nueva para "admin"
 ```
 
-Genera una contraseña nueva y segura para ese usuario y la muestra en pantalla (usa la base de `.env.local`; para la de producción, define antes `DATABASE_URL_DIRECT` como en la migración).
+Genera una contraseña nueva y segura para ese usuario y la muestra en pantalla. Usa la base definida en `.env.local`; para producción, define antes `DATABASE_URL_DIRECT` como en la migración. Si la base no tiene usuarios, el script lo indica y sugiere cómo inicializarla.
 
 Para simular una mesa: entra a `/admin/qr` y abre la URL que aparece debajo de cualquier QR.
 
